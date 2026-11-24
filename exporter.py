@@ -584,25 +584,26 @@ class TeslaFiCollector(object):
         metrics.append(teslafi_is_climate_on)
 
         left_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "left_temp_direction")
-        left_temp_direction = -1 if left_temp_direction is None else int(left_temp_direction)
+        # TeslaFi may send this as a decimal string (e.g. "17.0"), so parse as float
+        left_temp_direction = -1.0 if left_temp_direction is None else float(left_temp_direction)
         teslafi_left_temp_direction = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_left_temp_direction',
             'Left temp direction (?)',
             labels=label_keys)
         teslafi_left_temp_direction.add_metric(
-            labels=label_values, 
-            value=int(left_temp_direction))
+            labels=label_values,
+            value=left_temp_direction)
         metrics.append(teslafi_left_temp_direction)
 
         right_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "right_temp_direction")
-        right_temp_direction = -1 if right_temp_direction is None else int(right_temp_direction)
+        right_temp_direction = -1.0 if right_temp_direction is None else float(right_temp_direction)
         teslafi_right_temp_direction = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_right_temp_direction',
             'Right temp direction (?)',
             labels=label_keys)
         teslafi_right_temp_direction.add_metric(
-            labels=label_values, 
-            value=int(right_temp_direction))
+            labels=label_values,
+            value=right_temp_direction)
         metrics.append(teslafi_right_temp_direction)
 
         teslafi_charge_port_cold_weather_mode = GaugeMetricFamily(
