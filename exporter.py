@@ -197,6 +197,50 @@ class TeslaFiCollector(object):
                 1 if self.getSetData(teslafi_data, teslafi_data_old, "polling")=="True" else 0)
         metrics.append(teslafi_polling)
 
+        # Feed status describes this response, so never fall back to the last good data.
+        data_source = self.getSetData(teslafi_data, {}, "data_source")
+        teslafi_data_from_cache = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_data_from_cache',
+            'TeslaFi answered from its cache rather than the car (0=no, 1=yes)',
+            labels=label_keys)
+        teslafi_data_from_cache.add_metric(
+            labels=label_values,
+            value=math.nan if data_source is None else float(data_source == 'cache'))
+        metrics.append(teslafi_data_from_cache)
+
+        teslafi_cache_age_seconds = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_cache_age_seconds',
+            'Age of the cached data TeslaFi answered with (cache_time, assumed seconds)',
+            labels=label_keys)
+        teslafi_cache_age_seconds.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, {}, "cache_time")))
+        metrics.append(teslafi_cache_age_seconds)
+
+        rate_limit = self.getSetData(teslafi_data, {}, "rate_limit")
+        if not isinstance(rate_limit, dict):
+            rate_limit = {}
+        teslafi_rate_limit = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_rate_limit_requests',
+            'TeslaFi API rate limit (limit=allowed per window, remaining=left in this window)',
+            labels=label_keys + ['kind'])
+        teslafi_rate_limit.add_metric(
+            labels=label_values + ['limit'],
+            value=self.toNumber(rate_limit.get('limit')))
+        teslafi_rate_limit.add_metric(
+            labels=label_values + ['remaining'],
+            value=self.toNumber(rate_limit.get('remaining')))
+        metrics.append(teslafi_rate_limit)
+
+        teslafi_rate_limit_reset_seconds = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_rate_limit_reset_seconds',
+            'Seconds until the TeslaFi API rate limit window resets',
+            labels=label_keys)
+        teslafi_rate_limit_reset_seconds.add_metric(
+            labels=label_values,
+            value=self.toNumber(rate_limit.get('reset_in_seconds')))
+        metrics.append(teslafi_rate_limit_reset_seconds)
+
         teslafi_odometer_meter = CounterMetricFamily(
             PROMETHEUS_NAMESPACE + '_odometer_meter',
             'Odometer in meters',
@@ -205,6 +249,24 @@ class TeslaFiCollector(object):
             labels=label_values, 
             value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "odometer"))*1609.344)
         metrics.append(teslafi_odometer_meter)
+
+        teslafi_distance_since_reset_meter = CounterMetricFamily(
+            PROMETHEUS_NAMESPACE + '_distance_since_reset_meter',
+            'Distance driven since the trip counter was reset, in meters',
+            labels=label_keys)
+        teslafi_distance_since_reset_meter.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "MilesSinceReset"))*1609.344)
+        metrics.append(teslafi_distance_since_reset_meter)
+
+        teslafi_self_driving_distance_since_reset_meter = CounterMetricFamily(
+            PROMETHEUS_NAMESPACE + '_self_driving_distance_since_reset_meter',
+            'Distance driven on (Supervised) Full Self-Driving since the trip counter was reset, in meters',
+            labels=label_keys)
+        teslafi_self_driving_distance_since_reset_meter.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "SelfDrivingMilesSinceReset"))*1609.344)
+        metrics.append(teslafi_self_driving_distance_since_reset_meter)
 
         teslafi_outside_temperature = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_outside_temperature',
@@ -304,6 +366,72 @@ class TeslaFiCollector(object):
             labels=label_values, 
             value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "maxRange"))*1609.344)
         metrics.append(teslafi_maxRange_meter)
+
+        teslafi_battery_pack_voltage = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_battery_pack_voltage',
+            'Battery pack voltage in V',
+            labels=label_keys)
+        teslafi_battery_pack_voltage.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "pack_voltage")))
+        metrics.append(teslafi_battery_pack_voltage)
+
+        teslafi_battery_current_ampere = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_battery_current_ampere',
+            'Battery pack current in A',
+            labels=label_keys)
+        teslafi_battery_current_ampere.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "battery_current")))
+        metrics.append(teslafi_battery_current_ampere)
+
+        teslafi_battery_energy_remaining_kwh = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_battery_energy_remaining_kwh',
+            'Energy remaining in the battery in kWh',
+            labels=label_keys)
+        teslafi_battery_energy_remaining_kwh.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "energy_remaining")))
+        metrics.append(teslafi_battery_energy_remaining_kwh)
+
+        teslafi_battery_nominal_full_pack_energy_kwh = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_battery_nominal_full_pack_energy_kwh',
+            'Energy the battery holds when full, in kWh (falls as the battery degrades)',
+            labels=label_keys)
+        teslafi_battery_nominal_full_pack_energy_kwh.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "nominal_full_pack_energy_kwh")))
+        metrics.append(teslafi_battery_nominal_full_pack_energy_kwh)
+
+        teslafi_battery_module_temperature = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_battery_module_temperature',
+            'Battery module temperature in °C (bound=min: coldest module, max: warmest module)',
+            labels=label_keys + ['bound'])
+        teslafi_battery_module_temperature.add_metric(
+            labels=label_values + ['min'],
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "module_temp_min")))
+        teslafi_battery_module_temperature.add_metric(
+            labels=label_values + ['max'],
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "module_temp_max")))
+        metrics.append(teslafi_battery_module_temperature)
+
+        teslafi_lifetime_energy_used_kwh = CounterMetricFamily(
+            PROMETHEUS_NAMESPACE + '_lifetime_energy_used_kwh',
+            'Energy drawn from the battery over the car\'s lifetime, in kWh',
+            labels=label_keys)
+        teslafi_lifetime_energy_used_kwh.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "lifetime_energy_used")))
+        metrics.append(teslafi_lifetime_energy_used_kwh)
+
+        teslafi_lifetime_energy_charged_kwh = CounterMetricFamily(
+            PROMETHEUS_NAMESPACE + '_lifetime_energy_charged_kwh',
+            'Energy charged into the battery over the car\'s lifetime, in kWh',
+            labels=label_keys)
+        teslafi_lifetime_energy_charged_kwh.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "lifetime_energy_charged_kwh")))
+        metrics.append(teslafi_lifetime_energy_charged_kwh)
 
         teslafi_charge_limit_soc = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_charge_limit_soc',
@@ -628,27 +756,44 @@ class TeslaFiCollector(object):
             value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_climate_on", -1)))
         metrics.append(teslafi_is_climate_on)
 
-        left_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "left_temp_direction")
-        left_temp_direction = -1.0 if left_temp_direction is None else self.toNumber(left_temp_direction)
-        teslafi_left_temp_direction = GaugeMetricFamily(
-            PROMETHEUS_NAMESPACE + '_left_temp_direction',
-            'Left temp direction (?)',
-            labels=label_keys)
-        teslafi_left_temp_direction.add_metric(
-            labels=label_values,
-            value=left_temp_direction)
-        metrics.append(teslafi_left_temp_direction)
+        # left_temp_direction/right_temp_direction are not exported: TeslaFi now fills
+        # left_temp_direction with module_temp_min (see _battery_module_temperature).
 
-        right_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "right_temp_direction")
-        right_temp_direction = -1.0 if right_temp_direction is None else self.toNumber(right_temp_direction)
-        teslafi_right_temp_direction = GaugeMetricFamily(
-            PROMETHEUS_NAMESPACE + '_right_temp_direction',
-            'Right temp direction (?)',
+        teslafi_steering_wheel_heater = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_steering_wheel_heater',
+            'Steering wheel heater (0=off, 1=on, -1=unknown)',
             labels=label_keys)
-        teslafi_right_temp_direction.add_metric(
+        teslafi_steering_wheel_heater.add_metric(
             labels=label_values,
-            value=right_temp_direction)
-        metrics.append(teslafi_right_temp_direction)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "steering_wheel_heater", -1)))
+        metrics.append(teslafi_steering_wheel_heater)
+
+        teslafi_side_mirror_heaters = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_side_mirror_heaters',
+            'Side mirror heaters (0=off, 1=on, -1=unknown)',
+            labels=label_keys)
+        teslafi_side_mirror_heaters.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "side_mirror_heaters", -1)))
+        metrics.append(teslafi_side_mirror_heaters)
+
+        teslafi_wiper_blade_heater = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_wiper_blade_heater',
+            'Wiper blade heater (0=off, 1=on, -1=unknown)',
+            labels=label_keys)
+        teslafi_wiper_blade_heater.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "wiper_blade_heater", -1)))
+        metrics.append(teslafi_wiper_blade_heater)
+
+        teslafi_cabin_overheat_protection_allowed = GaugeMetricFamily(
+            PROMETHEUS_NAMESPACE + '_cabin_overheat_protection_allowed',
+            'Cabin overheat protection allowed (0=no, 1=yes, -1=unknown)',
+            labels=label_keys)
+        teslafi_cabin_overheat_protection_allowed.add_metric(
+            labels=label_values,
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "allow_cabin_overheat_protection", -1)))
+        metrics.append(teslafi_cabin_overheat_protection_allowed)
 
         teslafi_charge_port_cold_weather_mode = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_charge_port_cold_weather_mode',
