@@ -3,6 +3,7 @@
 import argparse
 import distutils.util as util
 import json
+import math
 import time
 import os
 import logging
@@ -28,6 +29,8 @@ class TeslaFiCollector(object):
 
     def __init__(self, teslafi_api_token, registry=prometheus_client.REGISTRY):
         self.teslafi_api_token = teslafi_api_token
+        # metrics currently being skipped, so each is warned about once rather than every scrape
+        self.skipped_metrics = set()
 
         registry.register(self)
 
@@ -70,14 +73,56 @@ class TeslaFiCollector(object):
         except KeyError:
             return default
 
+    def toNumber(self, value):
+        """Convert a TeslaFi value to float, or NaN if it is missing or not numeric.
+
+        TeslaFi drops fields and changes their types without notice (e.g. "17.0" where an
+        integer used to be). NaN marks the sample so dropMissingSamples() can leave it out
+        rather than one bad field failing the whole scrape.
+        """
+        if value is None:
+            return math.nan
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            logging.debug(f'Non-numeric value from TeslaFi: {value!r}')
+            return math.nan
+
+    def dropMissingSamples(self, metrics):
+        """Remove NaN samples (see toNumber) and any metric left with no samples."""
+        kept = []
+        skipped_now = set()
+        for metric in metrics:
+            samples = []
+            for sample in metric.samples:
+                if isinstance(sample.value, float) and math.isnan(sample.value):
+                    # name per-sample labels (e.g. teslafi_number's state) but not the car labels
+                    extra = ','.join(f'{k}="{v}"' for k, v in sample.labels.items()
+                                     if k not in ('vin', 'display_name'))
+                    skipped_now.add(f'{sample.name}{{{extra}}}' if extra else sample.name)
+                else:
+                    samples.append(sample)
+            metric.samples = samples
+            if samples:
+                kept.append(metric)
+
+        for name in sorted(skipped_now - self.skipped_metrics):
+            logging.warning(f'Skipping {name}: TeslaFi sent no usable value '
+                            '(LOGLEVEL=DEBUG shows non-numeric values)')
+        for name in sorted(self.skipped_metrics - skipped_now):
+            logging.info(f'{name} is reporting again')
+        self.skipped_metrics = skipped_now
+
+        return kept
+
     def collect(self):
-        
+
         teslafi_data = self.callTeslafiApi(None) # get current data (will be very empty if car is sleeping)
         # values are similar to the Tesla API. See:
         #   https://www.teslaapi.io/vehicles/state-and-settings
         #   https://tesla-api.timdorr.com/vehicle/state
 
-        if teslafi_data["outside_temp"] is None:
+        if teslafi_data.get("outside_temp") is None:
             # the data ist not complete, we complete it with older data.
             # normally we have good current data, if not (e.g. restart of exporter) we ask TeslaFi.
             if self.last_good_data is None:
@@ -139,7 +184,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_data_id.add_metric(
             labels=label_values, 
-            value=self.getSetData(teslafi_data, teslafi_data_old, "data_id"))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "data_id")))
         metrics.append(teslafi_data_id)
 
         teslafi_polling = GaugeMetricFamily(
@@ -158,7 +203,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_odometer_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "odometer"))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "odometer"))*1609.344)
         metrics.append(teslafi_odometer_meter)
 
         teslafi_outside_temperature = GaugeMetricFamily(
@@ -167,7 +212,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_outside_temperature.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "outside_temp")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "outside_temp")))
         metrics.append(teslafi_outside_temperature)
 
         teslafi_inside_temperature = GaugeMetricFamily(
@@ -176,7 +221,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_inside_temperature.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "inside_temp")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "inside_temp")))
         metrics.append(teslafi_inside_temperature)
 
         teslafi_driver_set_temperature = GaugeMetricFamily(
@@ -185,7 +230,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_driver_set_temperature.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "driver_temp_setting")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "driver_temp_setting")))
         metrics.append(teslafi_driver_set_temperature)
 
         teslafi_passenger_set_temperature = GaugeMetricFamily(
@@ -194,7 +239,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_passenger_set_temperature.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "passenger_temp_setting", -1000)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "passenger_temp_setting", -1000)))
         metrics.append(teslafi_passenger_set_temperature)
 
         teslafi_fan_status = GaugeMetricFamily(
@@ -203,7 +248,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_fan_status.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "fan_status")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "fan_status")))
         metrics.append(teslafi_fan_status)
 
         teslafi_battery_level = GaugeMetricFamily(
@@ -212,7 +257,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_battery_level.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "battery_level")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "battery_level")))
         metrics.append(teslafi_battery_level)
 
         teslafi_usable_battery_level = GaugeMetricFamily(
@@ -221,7 +266,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_usable_battery_level.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "usable_battery_level", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "usable_battery_level", -1)))
         metrics.append(teslafi_usable_battery_level)
 
         teslafi_battery_range_meter = GaugeMetricFamily(
@@ -230,7 +275,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_battery_range_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "battery_range"))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "battery_range"))*1609.344)
         metrics.append(teslafi_battery_range_meter)
 
         teslafi_battery_range_ideal_meter = GaugeMetricFamily(
@@ -239,7 +284,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_battery_range_ideal_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "ideal_battery_range"))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "ideal_battery_range"))*1609.344)
         metrics.append(teslafi_battery_range_ideal_meter)
 
         teslafi_battery_range_est_meter = GaugeMetricFamily(
@@ -248,7 +293,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_battery_range_est_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "est_battery_range"))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "est_battery_range", -(1/1609.344)))*1609.344)
         metrics.append(teslafi_battery_range_est_meter)
 
         teslafi_maxRange_meter = GaugeMetricFamily(
@@ -257,7 +302,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_maxRange_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "maxRange"))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "maxRange"))*1609.344)
         metrics.append(teslafi_maxRange_meter)
 
         teslafi_charge_limit_soc = GaugeMetricFamily(
@@ -266,11 +311,11 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_limit_soc.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_limit_soc")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_limit_soc")))
         metrics.append(teslafi_charge_limit_soc)
 
         gps_as_of = self.getSetData(teslafi_data, teslafi_data_old, "gps_as_of")
-        gps_as_of = 0.0 if gps_as_of is None or gps_as_of == 'NULL' else float(gps_as_of)
+        gps_as_of = 0.0 if gps_as_of is None or gps_as_of == 'NULL' else self.toNumber(gps_as_of)
         teslafi_gps_as_of = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_gps_as_of',
             'GPS timestamp',
@@ -281,7 +326,7 @@ class TeslaFiCollector(object):
         metrics.append(teslafi_gps_as_of)
 
         heading = self.getSetData(teslafi_data, teslafi_data_old, "heading")
-        heading = -1.0 if heading is None else float(heading)
+        heading = -1.0 if heading is None else self.toNumber(heading)
         teslafi_heading = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_heading',
             'Heading (in degree)',
@@ -297,7 +342,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_longitude.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "longitude")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "longitude")))
         metrics.append(teslafi_longitude)
 
         teslafi_latitude = GaugeMetricFamily(
@@ -306,7 +351,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_latitude.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "latitude")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "latitude")))
         metrics.append(teslafi_latitude)
 
         teslafi_idleTime = GaugeMetricFamily(
@@ -315,7 +360,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_idleTime.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "idleTime")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "idleTime")))
         metrics.append(teslafi_idleTime)
 
         label_keys_number = list(label_keys)
@@ -330,25 +375,25 @@ class TeslaFiCollector(object):
         label_values_number.append("idle")
         teslafi_number.add_metric(
             labels=label_values_number, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "idleNumber")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "idleNumber")))
 
         label_values_number = list(label_values)
         label_values_number.append("sleep")
         teslafi_number.add_metric(
             labels=label_values_number, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "sleepNumber")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "sleepNumber")))
 
         label_values_number = list(label_values)
         label_values_number.append("drive")
         teslafi_number.add_metric(
             labels=label_values_number, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "driveNumber")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "driveNumber")))
 
         label_values_number = list(label_values)
         label_values_number.append("charge")
         teslafi_number.add_metric(
             labels=label_values_number, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "chargeNumber")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "chargeNumber")))
 
         teslafi_sentry_mode = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_sentry_mode',
@@ -356,7 +401,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_sentry_mode.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "sentry_mode", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "sentry_mode", -1)))
         metrics.append(teslafi_sentry_mode)
 
         teslafi_locked = GaugeMetricFamily(
@@ -365,7 +410,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_locked.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "locked")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "locked")))
         metrics.append(teslafi_locked)
 
         teslafi_is_user_present = GaugeMetricFamily(
@@ -374,7 +419,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_user_present.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_user_present", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_user_present", -1)))
         metrics.append(teslafi_is_user_present)
 
         teslafi_in_service = GaugeMetricFamily(
@@ -383,18 +428,18 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_in_service.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "in_service", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "in_service", -1)))
         metrics.append(teslafi_in_service)
 
         center_display_state = self.getSetData(teslafi_data, teslafi_data_old, "center_display_state")
-        center_display_state = -1 if center_display_state is None else int(center_display_state)
+        center_display_state = -1.0 if center_display_state is None else self.toNumber(center_display_state)
         teslafi_center_display_state = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_center_display_state',
             'Center display state (0=off, 2=?, 3=?, 4=on)',
             labels=label_keys)
         teslafi_center_display_state.add_metric(
             labels=label_values, 
-            value=int(center_display_state))
+            value=center_display_state)
         metrics.append(teslafi_center_display_state)
 
         label_keys_location = list(label_keys)
@@ -409,37 +454,37 @@ class TeslaFiCollector(object):
         label_values_location.append("front driver")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "df")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "df")))
 
         label_values_location = list(label_values)
         label_values_location.append("rear driver")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "dr")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "dr")))
 
         label_values_location = list(label_values)
         label_values_location.append("front passenger")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "pf")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "pf")))
 
         label_values_location = list(label_values)
         label_values_location.append("rear passenger")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "pr")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "pr")))
 
         label_values_location = list(label_values)
         label_values_location.append("front trunk")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "ft")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "ft")))
 
         label_values_location = list(label_values)
         label_values_location.append("rear trunk")
         teslafi_door_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "rt")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "rt")))
 
         label_keys_location = list(label_keys)
         label_keys_location.append("location")
@@ -453,25 +498,25 @@ class TeslaFiCollector(object):
         label_values_location.append("front driver")
         teslafi_window_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "fd_window")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "fd_window")))
 
         label_values_location = list(label_values)
         label_values_location.append("rear driver")
         teslafi_window_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "rd_window")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "rd_window")))
 
         label_values_location = list(label_values)
         label_values_location.append("front passenger")
         teslafi_window_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "fp_window")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "fp_window")))
 
         label_values_location = list(label_values)
         label_values_location.append("rear passenger")
         teslafi_window_open.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "rp_window")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "rp_window")))
 
         label_keys_location = list(label_keys)
         label_keys_location.append("location")
@@ -485,31 +530,31 @@ class TeslaFiCollector(object):
         label_values_location.append("front driver")
         teslafi_seat_heater.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_left", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_left", -1)))
 
         label_values_location = list(label_values)
         label_values_location.append("rear driver")
         teslafi_seat_heater.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_left", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_left", -1)))
 
         label_values_location = list(label_values)
         label_values_location.append("front passenger")
         teslafi_seat_heater.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_right", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_right", -1)))
 
         label_values_location = list(label_values)
         label_values_location.append("rear passenger")
         teslafi_seat_heater.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_right", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_right", -1)))
 
         label_values_location = list(label_values)
         label_values_location.append("rear center")
         teslafi_seat_heater.add_metric(
             labels=label_values_location, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_center", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "seat_heater_rear_center", -1)))
 
         teslafi_homelink_nearby = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_homelink_nearby',
@@ -517,7 +562,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_homelink_nearby.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "homelink_nearby", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "homelink_nearby", -1)))
         metrics.append(teslafi_homelink_nearby)
 
         teslafi_battery_heater_on = GaugeMetricFamily(
@@ -526,7 +571,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_battery_heater_on.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "battery_heater_on", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "battery_heater_on", -1)))
         metrics.append(teslafi_battery_heater_on)
 
         teslafi_is_front_defroster_on = GaugeMetricFamily(
@@ -535,7 +580,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_front_defroster_on.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_front_defroster_on", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_front_defroster_on", -1)))
         metrics.append(teslafi_is_front_defroster_on)
 
         teslafi_is_rear_defroster_on = GaugeMetricFamily(
@@ -544,7 +589,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_rear_defroster_on.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_rear_defroster_on", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_rear_defroster_on", -1)))
         metrics.append(teslafi_is_rear_defroster_on)
 
         teslafi_defrost_mode = GaugeMetricFamily(
@@ -553,7 +598,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_defrost_mode.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "defrost_mode", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "defrost_mode", -1)))
         metrics.append(teslafi_defrost_mode)
 
         teslafi_is_preconditioning = GaugeMetricFamily(
@@ -562,7 +607,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_preconditioning.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_preconditioning", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_preconditioning", -1)))
         metrics.append(teslafi_is_preconditioning)
 
         teslafi_is_auto_conditioning_on = GaugeMetricFamily(
@@ -571,7 +616,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_auto_conditioning_on.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_auto_conditioning_on", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_auto_conditioning_on", -1)))
         metrics.append(teslafi_is_auto_conditioning_on)
 
         teslafi_is_climate_on = GaugeMetricFamily(
@@ -580,12 +625,11 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_is_climate_on.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "is_climate_on", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "is_climate_on", -1)))
         metrics.append(teslafi_is_climate_on)
 
         left_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "left_temp_direction")
-        # TeslaFi may send this as a decimal string (e.g. "17.0"), so parse as float
-        left_temp_direction = -1.0 if left_temp_direction is None else float(left_temp_direction)
+        left_temp_direction = -1.0 if left_temp_direction is None else self.toNumber(left_temp_direction)
         teslafi_left_temp_direction = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_left_temp_direction',
             'Left temp direction (?)',
@@ -596,7 +640,7 @@ class TeslaFiCollector(object):
         metrics.append(teslafi_left_temp_direction)
 
         right_temp_direction = self.getSetData(teslafi_data, teslafi_data_old, "right_temp_direction")
-        right_temp_direction = -1.0 if right_temp_direction is None else float(right_temp_direction)
+        right_temp_direction = -1.0 if right_temp_direction is None else self.toNumber(right_temp_direction)
         teslafi_right_temp_direction = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_right_temp_direction',
             'Right temp direction (?)',
@@ -612,7 +656,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_port_cold_weather_mode.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "charge_port_cold_weather_mode", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_port_cold_weather_mode", -1)))
         metrics.append(teslafi_charge_port_cold_weather_mode)
 
         teslafi_charge_port_door_open = GaugeMetricFamily(
@@ -621,7 +665,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_port_door_open.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "charge_port_door_open", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_port_door_open", -1)))
         metrics.append(teslafi_charge_port_door_open)
 
         teslafi_time_to_full_charge_seconds = GaugeMetricFamily(
@@ -630,7 +674,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_time_to_full_charge_seconds.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "time_to_full_charge", -1/3600))*60*60)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "time_to_full_charge", -1/3600))*60*60)
         metrics.append(teslafi_time_to_full_charge_seconds)
 
         teslafi_charge_current_request_ampere = GaugeMetricFamily(
@@ -639,7 +683,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_current_request_ampere.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_current_request")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_current_request")))
         metrics.append(teslafi_charge_current_request_ampere)
 
         teslafi_charge_enable_request = GaugeMetricFamily(
@@ -648,7 +692,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_enable_request.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_enable_request")))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_enable_request")))
         metrics.append(teslafi_charge_enable_request)
 
         teslafi_charger_power_kw = GaugeMetricFamily(
@@ -657,7 +701,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charger_power_kw.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charger_power", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charger_power", -1)))
         metrics.append(teslafi_charger_power_kw)
 
         teslafi_charger_pilot_current_ampere = GaugeMetricFamily(
@@ -666,7 +710,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charger_pilot_current_ampere.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charger_pilot_current", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charger_pilot_current", -1)))
         metrics.append(teslafi_charger_pilot_current_ampere)
 
         teslafi_charger_actual_current_ampere = GaugeMetricFamily(
@@ -675,7 +719,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charger_actual_current_ampere.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charger_actual_current", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charger_actual_current", -1)))
         metrics.append(teslafi_charger_actual_current_ampere)
 
         teslafi_charge_current_request_max_ampere = GaugeMetricFamily(
@@ -684,7 +728,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_current_request_max_ampere.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_current_request_max", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_current_request_max", -1)))
         metrics.append(teslafi_charge_current_request_max_ampere)
 
         teslafi_charge_energy_added_kwh = GaugeMetricFamily(
@@ -693,7 +737,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_energy_added_kwh.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_energy_added", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_energy_added", -1)))
         metrics.append(teslafi_charge_energy_added_kwh)
 
         teslafi_charge_range_ideal_added_meter = GaugeMetricFamily(
@@ -702,7 +746,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_range_ideal_added_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_miles_added_ideal", -(1/1609.344)))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_miles_added_ideal", -(1/1609.344)))*1609.344)
         metrics.append(teslafi_charge_range_ideal_added_meter)
 
         teslafi_charge_range_rated_added_meter = GaugeMetricFamily(
@@ -711,7 +755,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_range_rated_added_meter.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_miles_added_rated", -(1/1609.344)))*1609.344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_miles_added_rated", -(1/1609.344)))*1609.344)
         metrics.append(teslafi_charge_range_rated_added_meter)
 
         teslafi_charge_rate_kmh = GaugeMetricFamily(
@@ -720,7 +764,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charge_rate_kmh.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charge_rate", -(1/1609.344)))*1.609344)
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charge_rate", -(1/1609.344)))*1.609344)
         metrics.append(teslafi_charge_rate_kmh)
 
         teslafi_charger_voltage = GaugeMetricFamily(
@@ -729,7 +773,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_charger_voltage.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "charger_voltage", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "charger_voltage", -1)))
         metrics.append(teslafi_charger_voltage)
 
         teslafi_fast_charger_present = GaugeMetricFamily(
@@ -738,7 +782,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_fast_charger_present.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "fast_charger_present", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "fast_charger_present", -1)))
         metrics.append(teslafi_fast_charger_present)
 
         teslafi_trip_charging = GaugeMetricFamily(
@@ -747,11 +791,11 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_trip_charging.add_metric(
             labels=label_values, 
-            value=int(self.getSetData(teslafi_data, teslafi_data_old, "trip_charging", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "trip_charging", -1)))
         metrics.append(teslafi_trip_charging)
 
         speed = self.getSetData(teslafi_data, teslafi_data_old, "speed")
-        speed = 0.0 if speed is None else float(speed)
+        speed = 0.0 if speed is None else self.toNumber(speed)
         teslafi_speed_kmh = GaugeMetricFamily(
             PROMETHEUS_NAMESPACE + '_speed_kmh',
             'Speed in kmh',
@@ -767,7 +811,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_power_kw.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "power", 0)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "power", 0)))
         metrics.append(teslafi_power_kw)
 
         car_state = self.getSetData(teslafi_data, teslafi_data_old, "carState")
@@ -1023,7 +1067,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_tpms_front_left.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "tpms_front_left", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "tpms_front_left", -1)))
         metrics.append(teslafi_tpms_front_left)
 
         teslafi_tpms_front_right = GaugeMetricFamily(
@@ -1032,7 +1076,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_tpms_front_right.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "tpms_front_right", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "tpms_front_right", -1)))
         metrics.append(teslafi_tpms_front_right)
 
         teslafi_tpms_rear_left = GaugeMetricFamily(
@@ -1041,7 +1085,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_tpms_rear_left.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "tpms_rear_left", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "tpms_rear_left", -1)))
         metrics.append(teslafi_tpms_rear_left)
 
         teslafi_tpms_rear_right = GaugeMetricFamily(
@@ -1050,7 +1094,7 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_tpms_rear_right.add_metric(
             labels=label_values, 
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "tpms_rear_right", -1)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "tpms_rear_right", -1)))
         metrics.append(teslafi_tpms_rear_right)
 
         teslafi_elevation = GaugeMetricFamily(
@@ -1059,10 +1103,10 @@ class TeslaFiCollector(object):
             labels=label_keys)
         teslafi_elevation.add_metric(
             labels=label_values,
-            value=float(self.getSetData(teslafi_data, teslafi_data_old, "elevation", -1000)))
+            value=self.toNumber(self.getSetData(teslafi_data, teslafi_data_old, "elevation", -1000)))
         metrics.append(teslafi_elevation)
 
-        return metrics
+        return self.dropMissingSamples(metrics)
 
 if __name__ == '__main__':
     logging.basicConfig(level=os.environ.get("LOGLEVEL", "INFO"))
